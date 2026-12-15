@@ -27,6 +27,13 @@ const REPLY_KEYBOARD = {
   resize_keyboard: true,
 };
 
+function isChatAllowed(chatId, env) {
+  const raw = (env.ALLOWED_CHAT_ID || "").trim();
+  if (!raw) return true;
+  const allowed = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  return allowed.includes(String(chatId));
+}
+
 export default {
   async fetch(request, env) {
     const reqUrl = new URL(request.url);
@@ -63,7 +70,7 @@ export default {
     }
 
     const chatId = String(msg.chat.id);
-    if (env.ALLOWED_CHAT_ID && chatId !== String(env.ALLOWED_CHAT_ID).trim()) {
+    if (!isChatAllowed(chatId, env)) {
       return new Response("OK", { status: 200 });
     }
 
@@ -145,7 +152,7 @@ async function handleMessage(msg, chatId, env) {
 
 async function handleCallback(cb, env) {
   const chatId = String(cb.message?.chat?.id || "");
-  if (env.ALLOWED_CHAT_ID && chatId !== String(env.ALLOWED_CHAT_ID).trim()) {
+  if (!isChatAllowed(chatId, env)) {
     await answerCallback(env, cb.id, "Tidak diizinkan");
     return;
   }
