@@ -260,7 +260,13 @@ def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
         resp = _fetch(f"{url}{path}")
         if resp and resp.status_code == 200:
             checked_paths.append(path)
-            matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(resp.text)))
+            text_to_scan = resp.text
+            if path == "/robots.txt":
+                # Ignore # comment lines written by admins (e.g. documentation notes)
+                text_to_scan = "\n".join(
+                    line for line in resp.text.splitlines() if not line.lstrip().startswith("#")
+                )
+            matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(text_to_scan)))
             if matches:
                 report.status = "TERINFEKSI"
                 report.findings.append(f"Spam terdeteksi di {path}: {', '.join(matches[:6])}")
