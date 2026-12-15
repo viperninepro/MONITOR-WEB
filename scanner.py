@@ -554,15 +554,29 @@ def _check_2hop_and_doorways(url: str, html: str, report: ScanReport) -> None:
         bot_resp = _fetch(link, PERSONAS[1][1])
         if not bot_resp or bot_resp.status_code != 200:
             return False, [], ""
+        local_findings: list[str] = []
+        forced = ""
         matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(bot_resp.text)))
         if matches:
             _classify_keyword_hit(matches, report, f"sub-halaman ({link})", bot_resp.text)
+        if idx < 15:
+            base_host = urlparse(url).netloc.lower()
+            for s_src in re.findall(r"<script[^>]+src=['\"](https?://[^'\">]+)", bot_resp.text, re.I):
+                s_host = urlparse(s_src).netloc.lower()
+                if s_host != base_host and not any(s_host.endswith(d) for d in TRUSTED_SCRIPT_DOMAINS):
+                    js_r = _fetch(s_src)
+                    if js_r and js_r.status_code == 200 and (
+                        SUSPICIOUS_JS_PATTERN.search(js_r.text) or GAMBLING_PATTERN.search(js_r.text)
+                    ):
+                        forced = "TERINFEKSI"
+                        local_findings.append(f"Skrip berbahaya di sub-halaman ({link}): {s_src}")
         if idx < 5:
             norm_resp = _fetch(link, PERSONAS[0][1])
             if norm_resp and norm_resp.status_code == 200:
                 if _extract_title(norm_resp.text) != _extract_title(bot_resp.text):
-                    return True, [f"Cloaking sub-halaman terdeteksi: {link}"], "TERINFEKSI"
-        return True, [], ""
+                    forced = "TERINFEKSI"
+                    local_findings.append(f"Cloaking sub-halaman terdeteksi: {link}")
+        return True, local_findings, forced
 
     def _probe_path(path: str) -> tuple[str, requests.Response | None]:
         return path, _fetch(f"{url}{path}", PERSONAS[1][1])
@@ -668,17 +682,30 @@ def _check_search_index_and_archive(url: str, report: ScanReport) -> None:
         for items in batch_results:
             for item in items:
                 link = item.get("link", "")
-                if link and link not in seen_links:
+                combined = f"{item.get('title', '')} {item.get('snippet', '')} {link}"
+                if link and link not in seen_links and GAMBLING_PATTERN.search(combined):
                     seen_links.add(link)
                     organic_hits.append(item)
 
         if organic_hits:
-            report.status = "TERINFEKSI"
-            for item in organic_hits[:5]:
-                report.findings.append(
-                    f"Terindeks di Mesin Pencari: {item.get('link')} ({item.get('title', '')[:50]})"
-                )
-        report.details.append(f"Index Check (100 Kata Kunci): {len(organic_hits)} hasil judi")
+            def _verify_live(item: dict) -> tuple[dict, int | None]:
+                r = _fetch(item.get("link", ""), PERSONAS[1][1])
+                return item, (r.status_code if r else None)
+
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                verified = list(pool.map(_verify_live, organic_hits[:5]))
+
+            for item, code in verified:
+                link = item.get("link", "")
+                title = (item.get("title") or "")[:50]
+                if code == 200:
+                    report.status = "TERINFEKSI"
+                    report.findings.append(f"Terindeks & AKTIF (HTTP 200): {link} ({title})")
+                else:
+                    if report.status == "AMAN":
+                        report.status = "WASPADA"
+                    report.findings.append(f"Terindeks Cache Lama (HTTP {code or 'ERR'}): {link} ({title})")
+        report.details.append(f"Index Check (100 Kata Kunci): {len(organic_hits)} hasil terverifikasi")
 
     # Free historical/orphan URL discovery via Wayback CDX (live-verified)
     try:
