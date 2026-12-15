@@ -615,28 +615,70 @@ def _check_search_index_and_archive(url: str, report: ScanReport) -> None:
     host = urlparse(url).netloc.lower()
     serper_key = os.getenv("SERPER_API_KEY", "").strip()
     if serper_key:
-        try:
-            q = (
-                f'site:{host} (poker OR "idn poker" OR lidewapoker OR "slot gacor" OR '
-                f'togel OR maxwin OR sbobet OR judol OR "pragmatic play" OR score808)'
-            )
-            r = _get_session().post(
-                "https://google.serper.dev/search",
-                headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
-                json={"q": q, "num": 5},
-                timeout=8,
-            )
-            if r.status_code == 200:
-                organic = r.json().get("organic", [])
-                if organic:
-                    report.status = "TERINFEKSI"
-                    for item in organic[:3]:
-                        report.findings.append(
-                            f"Terindeks di Mesin Pencari: {item.get('link')} ({item.get('title', '')[:50]})"
-                        )
-                report.details.append(f"Index Check (Serper): {len(organic)} hasil judi")
-        except requests.RequestException:
-            pass
+        serper_batches = [
+            (
+                f'site:{host} ("slot gacor" OR "slot online" OR slot88 OR slot777 OR slot138 OR slot303 OR '
+                f'maxwin OR "rtp live" OR "rtp slot" OR "bocoran rtp" OR "pola gacor" OR "jam gacor" OR '
+                f'"scatter hitam" OR "kakek zeus" OR "gates of olympus" OR "mahjong ways" OR '
+                f'"starlight princess" OR "sweet bonanza" OR "sugar rush" OR "koi gate" OR '
+                f'"aztec gems" OR "pragmatic play" OR pgsoft OR "pg soft" OR "slot thailand")'
+            ),
+            (
+                f'site:{host} (poker OR "idn poker" OR idnpoker OR lidewapoker OR dewipoker OR '
+                f'"poker deposit" OR "poker online" OR dominoqq OR bandarqq OR aduqq OR "pkv games" OR '
+                f'"ceme online" OR "capsa susun" OR "live casino" OR "casino online" OR baccarat OR '
+                f'roulette OR sicbo OR "dragon tiger" OR "tembak ikan" OR joker123 OR spadegaming OR '
+                f'habanero OR "mpo slot" OR infini88)'
+            ),
+            (
+                f'site:{host} (togel OR "togel online" OR "togel hari ini" OR "togel hongkong" OR '
+                f'"togel singapore" OR "togel sidney" OR "togel macau" OR "toto macau" OR "toto togel" OR '
+                f'"bandar togel" OR "bo togel" OR "situs togel" OR "keluaran hk" OR "keluaran sgp" OR '
+                f'"keluaran sdy" OR "keluaran macau" OR "data hk" OR "data sgp" OR "data sdy" OR '
+                f'"paito warna" OR "prediksi togel" OR "syair togel" OR "4d togel" OR "togel 4d" OR "bo terpercaya")'
+            ),
+            (
+                f'site:{host} (sbobet OR ibcbet OR maxbet OR nova88 OR cmd368 OR "saba sports" OR '
+                f'"mix parlay" OR score808 OR "judi bola" OR "agen bola" OR "bandar bola" OR '
+                f'"taruhan bola" OR "sabung ayam" OR sv388 OR s128 OR judol OR "judi online" OR '
+                f'"situs judi" OR "daftar judi" OR "link alternatif" OR "deposit pulsa" OR '
+                f'"depo 5k" OR "depo 10k" OR "garansi kekalahan" OR "bonus new member 100")'
+            ),
+        ]
+
+        def _query_serper(q: str) -> list[dict]:
+            try:
+                r = _get_session().post(
+                    "https://google.serper.dev/search",
+                    headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
+                    json={"q": q, "num": 5},
+                    timeout=8,
+                )
+                if r.status_code == 200:
+                    return r.json().get("organic", [])
+            except requests.RequestException:
+                pass
+            return []
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            batch_results = list(pool.map(_query_serper, serper_batches))
+
+        seen_links: set[str] = set()
+        organic_hits: list[dict] = []
+        for items in batch_results:
+            for item in items:
+                link = item.get("link", "")
+                if link and link not in seen_links:
+                    seen_links.add(link)
+                    organic_hits.append(item)
+
+        if organic_hits:
+            report.status = "TERINFEKSI"
+            for item in organic_hits[:5]:
+                report.findings.append(
+                    f"Terindeks di Mesin Pencari: {item.get('link')} ({item.get('title', '')[:50]})"
+                )
+        report.details.append(f"Index Check (100 Kata Kunci): {len(organic_hits)} hasil judi")
 
     # Free historical/orphan URL discovery via Wayback CDX (live-verified)
     try:
