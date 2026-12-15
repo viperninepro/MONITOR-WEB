@@ -219,15 +219,36 @@ async function sendDomainList(env, chatId) {
 
 async function addDomainFlow(env, chatId, rawDomain) {
   const url = normalizeUrl(rawDomain);
+  const host = new URL(url).hostname;
   const { domains, sha } = await getDomainsJson(env);
+  const afterAddKeyboard = {
+    inline_keyboard: [
+      [{ text: `🔍 Scan ${host} Sekarang`, callback_data: `s:${host}`.slice(0, 64) }],
+      [
+        { text: "📋 Daftar Domain", callback_data: "list_domains" },
+        { text: "🏠 Menu", callback_data: "menu" },
+      ],
+    ],
+  };
+
   if (domains.includes(url)) {
-    await sendTelegram(env, chatId, `Domain \`${url}\` sudah ada di daftar.`, MENU_KEYBOARD);
+    await sendTelegram(
+      env,
+      chatId,
+      `Domain \`${url}\` sudah ada di daftar. Mau langsung di-scan sekarang?`,
+      afterAddKeyboard
+    );
     return;
   }
   domains.push(url);
   domains.sort();
   await saveDomainsJson(env, domains, sha, `chore: add ${url} via Telegram`);
-  await sendTelegram(env, chatId, `✅ Berhasil menambahkan \`${url}\` ke monitoring.`, MENU_KEYBOARD);
+  await sendTelegram(
+    env,
+    chatId,
+    `✅ Berhasil menambahkan \`${url}\` ke monitoring.\n\nMau langsung melakukan pengecekan scan sekarang?`,
+    afterAddKeyboard
+  );
 }
 
 async function removeDomainFlow(env, chatId, rawDomain) {
