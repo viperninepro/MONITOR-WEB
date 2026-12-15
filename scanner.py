@@ -616,7 +616,10 @@ def _check_search_index_and_archive(url: str, report: ScanReport) -> None:
     serper_key = os.getenv("SERPER_API_KEY", "").strip()
     if serper_key:
         try:
-            q = f"site:{host} (poker OR slot OR gacor OR togel OR maxwin OR deposit OR sbobet OR judol)"
+            q = (
+                f'site:{host} (poker OR "idn poker" OR lidewapoker OR "slot gacor" OR '
+                f'togel OR maxwin OR sbobet OR judol OR "pragmatic play" OR score808)'
+            )
             r = _get_session().post(
                 "https://google.serper.dev/search",
                 headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
