@@ -33,6 +33,19 @@ HIDDEN_CSS_PATTERN = re.compile(
     re.I,
 )
 
+INLINE_HIDDEN_STYLE = re.compile(
+    r"(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0|"
+    r"font-size\s*:\s*0|left\s*:\s*-\d{3,}px|top\s*:\s*-\d{3,}px)",
+    re.I,
+)
+
+OBFUSCATED_INLINE_JS = re.compile(
+    r"(eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k|"
+    r"eval\s*\(\s*atob\s*\(|String\.fromCharCode\s*\([^)]{20,}\)|"
+    r"document\.write\s*\(\s*unescape\s*\()",
+    re.I,
+)
+
 TRUSTED_SCRIPT_DOMAINS = (
     "cdnjs.cloudflare.com",
     "cdn.jsdelivr.net",
@@ -198,9 +211,49 @@ def _check_external_scripts_and_css(url: str, html: str, report: ScanReport) -> 
     report.details.append(f"Skrip Eksternal: {ext_count} ditemukan")
 
 
+def _check_inline_threats(url: str, html: str, report: ScanReport) -> None:
+    """Inspect inline scripts, hidden external anchors, and meta-refresh redirects."""
+    base_host = urlparse(url).netloc.lower()
+    soup = BeautifulSoup(html, "html.parser")
+
+    for script in soup.find_all("script", src=False):
+        code = script.string or ""
+        if OBFUSCATED_INLINE_JS.search(code):
+            report.status = "TERINFEKSI"
+            report.findings.append("Inline script obfuscation terdeteksi (eval/atob/fromCharCode).")
+            break
+
+    hidden_ext_links: list[str] = []
+    for tag in soup.find_all(style=True):
+        if not INLINE_HIDDEN_STYLE.search(tag.get("style", "")):
+            continue
+        anchors = [tag] if tag.name == "a" else tag.find_all("a", href=True)
+        for a in anchors:
+            href = (a.get("href") or "").strip()
+            if href.startswith(("http://", "https://")) and urlparse(href).netloc.lower() != base_host:
+                hidden_ext_links.append(href)
+    if hidden_ext_links:
+        report.status = "TERINFEKSI"
+        report.findings.append(
+            f"Tautan eksternal tersembunyi (inline style): {', '.join(hidden_ext_links[:3])}"
+        )
+
+    for meta in soup.find_all("meta", attrs={"http-equiv": re.compile(r"^refresh$", re.I)}):
+        content = meta.get("content", "")
+        m = re.search(r"url\s*=\s*['\"]?(https?://[^'\"\s>]+)", content, re.I)
+        if m and urlparse(m.group(1)).netloc.lower() != base_host:
+            report.status = "TERINFEKSI"
+            report.findings.append(f"Meta-refresh redirect ke luar domain: {m.group(1)}")
+
+    report.details.append(
+        f"Inline Threat Check: {'bersih' if not hidden_ext_links else f'{len(hidden_ext_links)} hidden link'}"
+    )
+
+
 def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
     """Scan robots.txt, sitemaps, and public WordPress REST API for spam."""
     checked_paths: list[str] = []
+    sub_sitemaps: list[str] = []
     for path in ("/robots.txt", "/wp-sitemap.xml", "/sitemap.xml"):
         resp = _fetch(f"{url}{path}")
         if resp and resp.status_code == 200:
@@ -209,6 +262,17 @@ def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
             if matches:
                 report.status = "TERINFEKSI"
                 report.findings.append(f"Spam terdeteksi di {path}: {', '.join(matches[:6])}")
+            if path.endswith(".xml"):
+                locs = re.findall(r"<loc>\s*(https?://[^<\s]+\.xml)\s*</loc>", resp.text, re.I)
+                sub_sitemaps.extend(locs[:2])
+
+    for sm_url in sub_sitemaps[:2]:
+        sm_resp = _fetch(sm_url)
+        if sm_resp and sm_resp.status_code == 200:
+            sm_matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(sm_resp.text)))
+            if sm_matches:
+                report.status = "TERINFEKSI"
+                report.findings.append(f"Spam di sub-sitemap ({sm_url}): {', '.join(sm_matches[:5])}")
 
     wp_api_ok: list[str] = []
     for ep in ("/wp-json/wp/v2/posts?per_page=15", "/wp-json/wp/v2/pages?per_page=15"):
@@ -250,5 +314,6 @@ def scan_domain(domain: str) -> ScanReport:
         return report
 
     _check_external_scripts_and_css(url, html, report)
+    _check_inline_threats(url, html, report)
     _check_sitemaps_and_wp_api(url, report)
     return report
