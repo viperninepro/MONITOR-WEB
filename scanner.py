@@ -14,10 +14,13 @@ REQUEST_TIMEOUT = 12
 
 GAMBLING_PATTERN = re.compile(
     r"\b("
-    r"slot|gacor|judi|judol|togel|maxwin|scatter|sbobet|bandar|"
-    r"pragmatic|pgsoft|slot88|zeus|poker|casino|rtp\s*live|"
-    r"link\s*alternatif|deposit\s*pulsa|mix\s*parlay|score808|"
-    r"bandar\s*togel|situs\s*resmi|bo\s*terpercaya"
+    r"slot\s*(?:gacor|online|88|777|demo|terpercaya|resmi)|gacor|judol|"
+    r"judi\s*(?:online|bola|slot|togel|casino)|situs\s*judi|agen\s*judi|daftar\s*judi|"
+    r"togel\s*(?:online|hari\s*ini|hongkong|singapore|sidney|sdy|hk|sgp)|"
+    r"maxwin|scatter\s*(?:hitam|slot|gratis)|sbobet|bandar\s*(?:togel|judi|slot|bola)|"
+    r"pragmatic\s*play|pg\s*soft|pgsoft|slot88|kakek\s*zeus|gates\s*of\s*olympus|"
+    r"rtp\s*live|rtp\s*slot|deposit\s*pulsa|mix\s*parlay|score808|"
+    r"bandar\s*togel|bo\s*terpercaya|link\s*alternatif\s*(?:slot|judi|togel|sbobet)"
     r")\b",
     re.I,
 )
@@ -337,6 +340,7 @@ def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
                 locs = re.findall(r"<loc>\s*(https?://[^<\s]+\.xml)\s*</loc>", resp.text, re.I)
                 sub_sitemaps.extend(locs[:2])
 
+    sub_sitemaps = list(dict.fromkeys(sub_sitemaps))
     for sm_url in sub_sitemaps[:5]:
         sm_resp = _fetch(sm_url)
         if sm_resp and sm_resp.status_code == 200:
