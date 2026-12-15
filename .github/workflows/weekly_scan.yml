@@ -10,6 +10,10 @@ on:
         description: "Opsional: pindai 1 domain saja (kosongkan untuk semua)"
         required: false
         default: ""
+      reply_chat_id:
+        description: "Opsional: Chat ID tujuan balasan"
+        required: false
+        default: ""
 
 jobs:
   scan:
@@ -32,4 +36,5 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           TARGET_DOMAIN: ${{ inputs.target_domain }}
+          REPLY_CHAT_ID: ${{ inputs.reply_chat_id }}
         run: python weekly_report.py

@@ -272,10 +272,10 @@ async function removeDomainFlow(env, chatId, rawDomain) {
 
 async function triggerScanFlow(env, chatId, rawDomain) {
   const target = rawDomain ? normalizeUrl(rawDomain) : "";
-  await triggerWorkflow(env, target);
+  await triggerWorkflow(env, target, chatId);
   const note = target
-    ? `🔍 Memicu pemindaian 18 lapis untuk \`${target}\`...\nHasil akan dikirim ke sini dalam ~30 detik.`
-    : "🔍 Memicu pemindaian 18 lapis untuk *semua domain*...\nHasil akan dikirim ke sini dalam ~30–60 detik.";
+    ? `🔍 Memicu pemindaian 30 lapis untuk \`${target}\`...\nHasil akan dikirim ke sini dalam ~30 detik.`
+    : "🔍 Memicu pemindaian 30 lapis untuk *semua domain*...\nHasil akan dikirim ke sini dalam ~30–60 detik.";
   await sendTelegram(env, chatId, note);
 }
 
@@ -321,12 +321,12 @@ async function saveDomainsJson(env, domains, sha, message) {
   }
 }
 
-async function triggerWorkflow(env, targetDomain) {
+async function triggerWorkflow(env, targetDomain, replyChatId = "") {
   const apiUrl = `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/weekly_scan.yml/dispatches`;
-  const payload = { ref: "main" };
-  if (targetDomain) {
-    payload.inputs = { target_domain: targetDomain };
-  }
+  const inputs = {};
+  if (targetDomain) inputs.target_domain = targetDomain;
+  if (replyChatId) inputs.reply_chat_id = String(replyChatId);
+  const payload = { ref: "main", inputs };
   const res = await fetch(apiUrl, {
     method: "POST",
     headers: githubHeaders(env),

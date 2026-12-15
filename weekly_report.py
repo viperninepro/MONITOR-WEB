@@ -67,7 +67,7 @@ def _send_telegram(token: str, chat_id: str, text: str) -> None:
 
 def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    chat_id = os.getenv("REPLY_CHAT_ID", "").strip() or os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         raise RuntimeError("TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID wajib diisi.")
 
