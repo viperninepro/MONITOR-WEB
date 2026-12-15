@@ -196,6 +196,8 @@ def _check_external_scripts_and_css(url: str, html: str, report: ScanReport) -> 
         src = iframe["src"].strip()
         if not src.startswith(("http://", "https://")):
             continue
+        if src.startswith("https://www.google.com/maps/embed"):
+            continue
         iframe_host = urlparse(src).netloc.lower()
         if iframe_host != base_host and not any(iframe_host.endswith(d) for d in TRUSTED_SCRIPT_DOMAINS):
             if report.status == "AMAN":

@@ -11,6 +11,11 @@
 
 export default {
   async fetch(request, env) {
+    const reqUrl = new URL(request.url);
+    if (request.method === "GET" && reqUrl.pathname === "/preview") {
+      return handlePreview(reqUrl, env);
+    }
+
     if (request.method !== "POST") {
       return new Response("MONITOR-WEB Telegram Webhook is running.", { status: 200 });
     }
@@ -165,6 +170,58 @@ async function triggerWorkflow(env, targetDomain) {
   if (!res.ok) {
     throw new Error(`GitHub Dispatch failed (${res.status})`);
   }
+}
+
+async function handlePreview(reqUrl, env) {
+  const raw = reqUrl.searchParams.get("url") || "";
+  if (!raw) {
+    return new Response("Missing ?url= parameter", { status: 400 });
+  }
+
+  const target = normalizeUrl(raw);
+  let targetHost = "";
+  try {
+    targetHost = new URL(target).hostname.toLowerCase();
+  } catch {
+    return new Response("Invalid URL", { status: 400 });
+  }
+
+  let allowed = targetHost.endsWith(".unej.ac.id") || targetHost === "unej.ac.id";
+  if (!allowed && env.GITHUB_TOKEN && env.GITHUB_REPO) {
+    try {
+      const { domains } = await getDomainsJson(env);
+      allowed = domains.some((d) => {
+        try {
+          return new URL(d).hostname.toLowerCase() === targetHost;
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      allowed = false;
+    }
+  }
+
+  if (!allowed) {
+    return new Response("Forbidden: domain is not in monitoring list.", { status: 403 });
+  }
+
+  const res = await fetch(target, {
+    headers: {
+      "User-Agent": "Googlebot/2.1 (+http://www.google.com/bot.html)",
+      Accept: "text/html,application/xhtml+xml",
+    },
+    redirect: "follow",
+  });
+
+  const html = await res.text();
+  const banner = `<div style="position:sticky;top:0;z-index:999999;background:#b91c1c;color:#fff;padding:10px 14px;font:600 13px/1.4 system-ui,sans-serif;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.3)">⚠️ PREVIEW BOT (SearchBot) — Tampilan yang dilihat crawler mesin pencari untuk: ${target}</div>`;
+  const patched = html.replace(/<head([^>]*)>/i, `<head$1><base href="${target}/">`).replace(/<body([^>]*)>/i, `<body$1>${banner}`);
+
+  return new Response(patched, {
+    status: 200,
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
 }
 
 async function sendTelegram(env, chatId, text) {

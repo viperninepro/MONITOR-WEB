@@ -8,6 +8,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import pytz
 import requests
@@ -39,6 +40,9 @@ def _format_report(reports: list[ScanReport]) -> str:
             lines.append("   • Bersih (tidak ditemukan indikasi judi online)")
         for detail in rep.details:
             lines.append(f"   • {html.escape(detail)}")
+        if rep.status in ("TERINFEKSI", "WASPADA"):
+            preview_url = f"https://monweb.boyblade.my.id/preview?url={quote(rep.url, safe='')}"
+            lines.append(f'   🔎 <a href="{html.escape(preview_url)}">Lihat Bukti Tampilan Bot (Preview)</a>')
         lines.append("")
 
     return "\n".join(lines).strip()
