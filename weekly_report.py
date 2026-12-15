@@ -76,7 +76,7 @@ def main() -> None:
     if not domains:
         raise RuntimeError("Daftar domain di domains.json kosong.")
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         reports = list(pool.map(scan_domain, domains))
 
     message = _format_report(reports)

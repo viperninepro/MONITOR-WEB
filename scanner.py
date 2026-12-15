@@ -1,16 +1,18 @@
-"""6-layer external scanner for detecting gambling malware, cloaking, and hidden link injections."""
+"""18-layer parallel external scanner for detecting gambling malware, cloaking, and hidden injections."""
 
 from __future__ import annotations
 
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 
-REQUEST_TIMEOUT = 12
+REQUEST_TIMEOUT = 10
 
 GAMBLING_PATTERN = re.compile(
     r"\b("
@@ -94,6 +96,20 @@ PERSONAS = [
     ),
 ]
 
+_THREAD_LOCAL = threading.local()
+
+
+def _get_session() -> requests.Session:
+    """Return a thread-local Session with HTTP connection pooling for TLS reuse."""
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _THREAD_LOCAL.session = sess
+    return sess
+
 
 @dataclass
 class ScanReport:
@@ -123,7 +139,7 @@ def _extract_title(html: str) -> str:
 
 def _fetch(url: str, headers: dict[str, str] | None = None) -> requests.Response | None:
     try:
-        return requests.get(
+        return _get_session().get(
             url,
             headers=headers or PERSONAS[0][1],
             timeout=REQUEST_TIMEOUT,
@@ -133,34 +149,34 @@ def _fetch(url: str, headers: dict[str, str] | None = None) -> requests.Response
         return None
 
 
-def _check_cloaking_and_keywords(url: str, report: ScanReport) -> str | None:
-    """Compare responses across normal and bot personas to catch cloaking."""
-    baseline_html: str | None = None
-    baseline_len = 0
-    baseline_title = "-"
+def _check_cloaking_and_keywords(url: str, report: ScanReport) -> tuple[str | None, requests.Response | None]:
+    """Fetch all personas in parallel and compare responses to catch cloaking."""
+    with ThreadPoolExecutor(max_workers=len(PERSONAS)) as pool:
+        results = list(pool.map(lambda p: (p[0], _fetch(url, p[1])), PERSONAS))
 
-    for label, headers in PERSONAS:
-        resp = _fetch(url, headers)
+    normal_resp = results[0][1]
+    if normal_resp is None:
+        report.status = "ERROR"
+        report.findings.append("Gagal terhubung ke server (timeout/SSL/DNS).")
+        return None, None
+
+    baseline_html = normal_resp.text
+    baseline_len = len(baseline_html)
+    baseline_title = _extract_title(baseline_html)
+    report.title = baseline_title
+
+    if normal_resp.url and urlparse(normal_resp.url).netloc != urlparse(url).netloc:
+        report.status = "WASPADA"
+        report.findings.append(f"Redirect ke domain lain: {normal_resp.url}")
+
+    for label, resp in results:
         if resp is None:
-            if label == "Normal":
-                report.status = "ERROR"
-                report.findings.append("Gagal terhubung ke server (timeout/SSL/DNS).")
-                return None
             continue
-
         html = resp.text
         title = _extract_title(html)
         matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(html)))
 
-        if label == "Normal":
-            baseline_html = html
-            baseline_len = len(html)
-            baseline_title = title
-            report.title = title
-            if resp.url and urlparse(resp.url).netloc != urlparse(url).netloc:
-                report.status = "WASPADA"
-                report.findings.append(f"Redirect ke domain lain: {resp.url}")
-        else:
+        if label != "Normal":
             size_diff = abs(len(html) - baseline_len)
             if title != baseline_title or (baseline_len > 0 and size_diff > max(5000, baseline_len * 0.25)):
                 report.status = "TERINFEKSI" if matches else "WASPADA"
@@ -174,43 +190,49 @@ def _check_cloaking_and_keywords(url: str, report: ScanReport) -> str | None:
             report.findings.append(f"Kata kunci judi pada {label}: {', '.join(matches[:8])}")
 
     report.details.append(f"Cloaking & Title: {baseline_len:,} byte | {baseline_title[:70]}")
-    return baseline_html
+    return baseline_html, normal_resp
 
 
-def _check_external_scripts_and_css(url: str, html: str, report: ScanReport) -> None:
-    """Inspect external scripts for dormant link injection and hidden CSS blocks."""
-    base_host = urlparse(url).netloc
-    soup = BeautifulSoup(html, "html.parser")
+def _check_external_scripts_and_css(url: str, soup: BeautifulSoup, report: ScanReport) -> None:
+    """Inspect external scripts in parallel for link injection and hidden CSS blocks."""
+    base_host = urlparse(url).netloc.lower()
 
     for style_tag in soup.find_all("style"):
-        css_text = style_tag.string or ""
-        css_match = HIDDEN_CSS_PATTERN.search(css_text)
+        css_match = HIDDEN_CSS_PATTERN.search(style_tag.string or "")
         if css_match:
             if report.status == "AMAN":
                 report.status = "WASPADA"
             report.findings.append(f"CSS menyembunyikan elemen link mencurigakan: {css_match.group(1)[:100]}")
 
+    ext_scripts: list[str] = []
+    untrusted_scripts: list[str] = []
     for script in soup.find_all("script", src=True):
         src = script["src"].strip()
         if not src.startswith(("http://", "https://")):
             continue
         script_host = urlparse(src).netloc.lower()
-        if script_host == base_host or any(script_host.endswith(d) for d in TRUSTED_SCRIPT_DOMAINS):
+        if script_host == base_host:
             continue
+        ext_scripts.append(src)
+        if not any(script_host.endswith(d) for d in TRUSTED_SCRIPT_DOMAINS):
+            untrusted_scripts.append(src)
 
-        js_resp = _fetch(src)
-        if js_resp and js_resp.status_code == 200:
-            if SUSPICIOUS_JS_PATTERN.search(js_resp.text) or GAMBLING_PATTERN.search(js_resp.text):
-                report.status = "TERINFEKSI"
-                report.findings.append(f"Skrip eksternal berbahaya terdeteksi: {src}")
+    if untrusted_scripts:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            js_resps = list(pool.map(_fetch, untrusted_scripts))
+        for src, js_resp in zip(untrusted_scripts, js_resps):
+            if js_resp and js_resp.status_code == 200:
+                if SUSPICIOUS_JS_PATTERN.search(js_resp.text) or GAMBLING_PATTERN.search(js_resp.text):
+                    report.status = "TERINFEKSI"
+                    report.findings.append(f"Skrip eksternal berbahaya terdeteksi: {src}")
+                else:
+                    if report.status == "AMAN":
+                        report.status = "WASPADA"
+                    report.findings.append(f"Skrip eksternal di luar whitelist: {src}")
             else:
                 if report.status == "AMAN":
                     report.status = "WASPADA"
-                report.findings.append(f"Skrip eksternal di luar whitelist: {src}")
-        else:
-            if report.status == "AMAN":
-                report.status = "WASPADA"
-            report.findings.append(f"Skrip eksternal tidak dikenal (gagal diakses): {src}")
+                report.findings.append(f"Skrip eksternal tidak dikenal (gagal diakses): {src}")
 
     for iframe in soup.find_all("iframe", src=True):
         src = iframe["src"].strip()
@@ -224,23 +246,15 @@ def _check_external_scripts_and_css(url: str, html: str, report: ScanReport) -> 
                 report.status = "WASPADA"
             report.findings.append(f"Iframe eksternal di luar whitelist: {src}")
 
-    ext_count = sum(
-        1
-        for s in soup.find_all("script", src=True)
-        if s["src"].strip().startswith(("http://", "https://"))
-        and urlparse(s["src"].strip()).netloc.lower() != base_host
-    )
-    report.details.append(f"Skrip Eksternal: {ext_count} ditemukan")
+    report.details.append(f"Skrip Eksternal: {len(ext_scripts)} ditemukan")
 
 
-def _check_inline_threats(url: str, html: str, report: ScanReport) -> None:
-    """Inspect inline scripts, hidden external anchors, and meta-refresh redirects."""
+def _check_inline_and_outbound(url: str, soup: BeautifulSoup, report: ScanReport) -> None:
+    """Inspect inline scripts, hidden external anchors, meta-refresh, outbound links, and noscript."""
     base_host = urlparse(url).netloc.lower()
-    soup = BeautifulSoup(html, "html.parser")
 
     for script in soup.find_all("script", src=False):
-        code = script.string or ""
-        if OBFUSCATED_INLINE_JS.search(code):
+        if OBFUSCATED_INLINE_JS.search(script.string or ""):
             report.status = "TERINFEKSI"
             report.findings.append("Inline script obfuscation terdeteksi (eval/atob/fromCharCode).")
             break
@@ -256,26 +270,13 @@ def _check_inline_threats(url: str, html: str, report: ScanReport) -> None:
                 hidden_ext_links.append(href)
     if hidden_ext_links:
         report.status = "TERINFEKSI"
-        report.findings.append(
-            f"Tautan eksternal tersembunyi (inline style): {', '.join(hidden_ext_links[:3])}"
-        )
+        report.findings.append(f"Tautan eksternal tersembunyi (inline style): {', '.join(hidden_ext_links[:3])}")
 
     for meta in soup.find_all("meta", attrs={"http-equiv": re.compile(r"^refresh$", re.I)}):
-        content = meta.get("content", "")
-        m = re.search(r"url\s*=\s*['\"]?(https?://[^'\"\s>]+)", content, re.I)
+        m = re.search(r"url\s*=\s*['\"]?(https?://[^'\"\s>]+)", meta.get("content", ""), re.I)
         if m and urlparse(m.group(1)).netloc.lower() != base_host:
             report.status = "TERINFEKSI"
             report.findings.append(f"Meta-refresh redirect ke luar domain: {m.group(1)}")
-
-    report.details.append(
-        f"Inline Threat Check: {'bersih' if not hidden_ext_links else f'{len(hidden_ext_links)} hidden link'}"
-    )
-
-
-def _check_outbound_and_noscript(url: str, html: str, report: ScanReport) -> None:
-    """Audit outbound external anchors, rel=sponsored links, and noscript spam."""
-    base_host = urlparse(url).netloc.lower()
-    soup = BeautifulSoup(html, "html.parser")
 
     suspicious_anchors: list[str] = []
     for a in soup.find_all("a", href=True):
@@ -289,62 +290,63 @@ def _check_outbound_and_noscript(url: str, html: str, report: ScanReport) -> Non
         text = " ".join(a.get_text(" ").split())
         if "sponsored" in rel or GAMBLING_PATTERN.search(text) or GAMBLING_PATTERN.search(href):
             suspicious_anchors.append(f"{href} ({text[:30]})")
-
     if suspicious_anchors:
         report.status = "TERINFEKSI"
         report.findings.append(f"Outbound anchor mencurigakan: {', '.join(suspicious_anchors[:3])}")
 
-    noscript_hits: list[str] = []
-    for ns in soup.find_all("noscript"):
-        ns_text = ns.get_text(" ")
-        matches = GAMBLING_PATTERN.findall(ns_text)
-        if matches:
-            noscript_hits.extend(m.lower() for m in matches)
+    noscript_hits = [
+        m.lower() for ns in soup.find_all("noscript") for m in GAMBLING_PATTERN.findall(ns.get_text(" "))
+    ]
     if noscript_hits:
         report.status = "TERINFEKSI"
         report.findings.append(f"Spam tersembunyi di <noscript>: {', '.join(sorted(set(noscript_hits))[:5])}")
 
+    report.details.append(
+        f"Inline Threat Check: {'bersih' if not hidden_ext_links else f'{len(hidden_ext_links)} hidden link'}"
+    )
 
-def _check_feeds_and_headers(url: str, report: ScanReport) -> None:
-    """Inspect RSS/comment feeds and HTTP response headers for anomalies."""
-    normal_resp = _fetch(url, PERSONAS[0][1])
-    if normal_resp:
-        missing_sec = [
-            h for h in ("Strict-Transport-Security", "X-Content-Type-Options", "X-Frame-Options")
-            if h not in normal_resp.headers
-        ]
-        x_redir = normal_resp.headers.get("X-Redirect-By", "")
-        if x_redir:
-            report.details.append(f"Header X-Redirect-By: {x_redir}")
-        report.details.append(
-            "Header Keamanan: lengkap"
-            if not missing_sec
-            else f"Header Keamanan belum ada: {', '.join(missing_sec)}"
-        )
 
-    feed_hits: list[str] = []
-    for feed_path in ("/feed/", "/comments/feed/"):
-        resp = _fetch(f"{url}{feed_path}")
-        if resp and resp.status_code == 200:
-            matches = GAMBLING_PATTERN.findall(resp.text)
+def _check_feeds_sitemaps_and_api(url: str, normal_resp: requests.Response, report: ScanReport) -> None:
+    """Check security headers, RSS feeds, robots.txt, sitemaps, and WP REST API in parallel."""
+    missing_sec = [
+        h for h in ("Strict-Transport-Security", "X-Content-Type-Options", "X-Frame-Options")
+        if h not in normal_resp.headers
+    ]
+    if normal_resp.headers.get("X-Redirect-By"):
+        report.details.append(f"Header X-Redirect-By: {normal_resp.headers['X-Redirect-By']}")
+    report.details.append(
+        "Header Keamanan: lengkap" if not missing_sec else f"Header Keamanan belum ada: {', '.join(missing_sec)}"
+    )
+
+    paths = (
+        "/feed/",
+        "/comments/feed/",
+        "/robots.txt",
+        "/wp-sitemap.xml",
+        "/sitemap.xml",
+        "/wp-json/wp/v2/posts?per_page=15",
+        "/wp-json/wp/v2/pages?per_page=15",
+    )
+    with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+        responses = list(pool.map(lambda p: (p, _fetch(f"{url}{p}")), paths))
+
+    checked_paths: list[str] = []
+    wp_api_ok: list[str] = []
+    sub_sitemaps: list[str] = []
+
+    for path, resp in responses:
+        if not resp or resp.status_code != 200:
+            continue
+
+        if path in ("/feed/", "/comments/feed/"):
+            matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(resp.text)))
             if matches:
                 report.status = "TERINFEKSI"
-                feed_hits.append(f"{feed_path}: {', '.join(sorted(set(m.lower() for m in matches))[:4])}")
-    if feed_hits:
-        report.findings.append(f"Spam di RSS Feed: {' | '.join(feed_hits)}")
-
-
-def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
-    """Scan robots.txt, sitemaps, and public WordPress REST API for spam."""
-    checked_paths: list[str] = []
-    sub_sitemaps: list[str] = []
-    for path in ("/robots.txt", "/wp-sitemap.xml", "/sitemap.xml"):
-        resp = _fetch(f"{url}{path}")
-        if resp and resp.status_code == 200:
+                report.findings.append(f"Spam di RSS Feed ({path}): {', '.join(matches[:4])}")
+        elif path in ("/robots.txt", "/wp-sitemap.xml", "/sitemap.xml"):
             checked_paths.append(path)
             text_to_scan = resp.text
             if path == "/robots.txt":
-                # Ignore # comment lines written by admins (e.g. documentation notes)
                 text_to_scan = "\n".join(
                     line for line in resp.text.splitlines() if not line.lstrip().startswith("#")
                 )
@@ -353,29 +355,15 @@ def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
                 report.status = "TERINFEKSI"
                 report.findings.append(f"Spam terdeteksi di {path}: {', '.join(matches[:6])}")
             if path.endswith(".xml"):
-                locs = re.findall(r"<loc>\s*(https?://[^<\s]+\.xml)\s*</loc>", resp.text, re.I)
-                sub_sitemaps.extend(locs[:2])
-
-    sub_sitemaps = list(dict.fromkeys(sub_sitemaps))
-    for sm_url in sub_sitemaps[:5]:
-        sm_resp = _fetch(sm_url)
-        if sm_resp and sm_resp.status_code == 200:
-            sm_matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(sm_resp.text)))
-            if sm_matches:
-                report.status = "TERINFEKSI"
-                report.findings.append(f"Spam di sub-sitemap ({sm_url}): {', '.join(sm_matches[:5])}")
-
-    wp_api_ok: list[str] = []
-    for ep in ("/wp-json/wp/v2/posts?per_page=15", "/wp-json/wp/v2/pages?per_page=15"):
-        resp = _fetch(f"{url}{ep}")
-        if resp and resp.status_code == 200:
+                sub_sitemaps.extend(re.findall(r"<loc>\s*(https?://[^<\s]+\.xml)\s*</loc>", resp.text, re.I)[:3])
+        elif path.startswith("/wp-json/"):
             try:
                 items = resp.json()
             except ValueError:
                 continue
             if not isinstance(items, list):
                 continue
-            wp_api_ok.append(ep.split("?")[0].split("/")[-1])
+            wp_api_ok.append(path.split("?")[0].split("/")[-1])
             for item in items:
                 content = (
                     item.get("title", {}).get("rendered", "")
@@ -386,8 +374,19 @@ def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
                 if matches:
                     report.status = "TERINFEKSI"
                     report.findings.append(
-                        f"Konten WP API mencurigakan ({item.get('link', ep)}): {', '.join(matches[:5])}"
+                        f"Konten WP API mencurigakan ({item.get('link', path)}): {', '.join(matches[:5])}"
                     )
+
+    unique_sitemaps = list(dict.fromkeys(sub_sitemaps))[:5]
+    if unique_sitemaps:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            sm_resps = list(pool.map(_fetch, unique_sitemaps))
+        for sm_url, sm_resp in zip(unique_sitemaps, sm_resps):
+            if sm_resp and sm_resp.status_code == 200:
+                sm_matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(sm_resp.text)))
+                if sm_matches:
+                    report.status = "TERINFEKSI"
+                    report.findings.append(f"Spam di sub-sitemap ({sm_url}): {', '.join(sm_matches[:5])}")
 
     report.details.append(
         f"Sitemap/Robots: {', '.join(checked_paths) if checked_paths else 'tidak tersedia'} | "
@@ -395,13 +394,12 @@ def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
     )
 
 
-def _check_subpages_and_backdoor_paths(url: str, html: str, report: ScanReport) -> None:
-    """Crawl top internal subpages for hidden spam and probe common doorway/listing paths."""
+def _check_subpages_and_backdoor_paths(url: str, soup: BeautifulSoup, report: ScanReport) -> None:
+    """Crawl up to 15 internal subpages and probe 9 doorway/listing paths in parallel."""
     base_host = urlparse(url).netloc.lower()
-    soup = BeautifulSoup(html, "html.parser")
-
     internal_links: list[str] = []
     seen = {url, f"{url}/"}
+
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         if href.startswith("/"):
@@ -418,35 +416,6 @@ def _check_subpages_and_backdoor_paths(url: str, html: str, report: ScanReport) 
         if len(internal_links) >= 15:
             break
 
-    def _scan_subpage(link: str) -> tuple[bool, list[str]]:
-        local_findings: list[str] = []
-        bot_resp = _fetch(link, PERSONAS[1][1])
-        if not bot_resp or bot_resp.status_code != 200:
-            return False, local_findings
-        matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(bot_resp.text)))
-        if matches:
-            local_findings.append(f"Spam di sub-halaman ({link}): {', '.join(matches[:5])}")
-        return True, local_findings
-
-    subpages_checked = 0
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        for ok, sub_findings in pool.map(_scan_subpage, internal_links):
-            if ok:
-                subpages_checked += 1
-            if sub_findings:
-                report.status = "TERINFEKSI"
-                report.findings.extend(sub_findings)
-
-    # Compare Normal vs SearchBot on top 3 subpages to catch subpage-only cloaking
-    for link in internal_links[:3]:
-        norm_r = _fetch(link, PERSONAS[0][1])
-        bot_r = _fetch(link, PERSONAS[1][1])
-        if norm_r and bot_r and norm_r.status_code == 200 and bot_r.status_code == 200:
-            if _extract_title(norm_r.text) != _extract_title(bot_r.text):
-                report.status = "TERINFEKSI"
-                report.findings.append(f"Cloaking sub-halaman terdeteksi: {link}")
-
-    doorway_hits: list[str] = []
     probe_paths = (
         "/slot/",
         "/gacor/",
@@ -458,18 +427,50 @@ def _check_subpages_and_backdoor_paths(url: str, html: str, report: ScanReport) 
         "/wp-content/uploads/",
         "/wp-content/plugins/",
     )
-    for path in probe_paths:
-        resp = _fetch(f"{url}{path}", PERSONAS[1][1])
-        if resp and resp.status_code == 200:
-            if path in ("/wp-content/uploads/", "/wp-content/plugins/") and "Index of /" in resp.text:
-                if report.status == "AMAN":
-                    report.status = "WASPADA"
-                report.findings.append(f"Directory listing terbuka pada {path}")
-            elif path not in ("/wp-content/uploads/", "/wp-content/plugins/"):
-                matches = GAMBLING_PATTERN.findall(resp.text)
-                if matches:
-                    report.status = "TERINFEKSI"
-                    doorway_hits.append(path)
+
+    def _scan_subpage(idx_link: tuple[int, str]) -> tuple[bool, list[str]]:
+        idx, link = idx_link
+        bot_resp = _fetch(link, PERSONAS[1][1])
+        if not bot_resp or bot_resp.status_code != 200:
+            return False, []
+        local_findings: list[str] = []
+        matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(bot_resp.text)))
+        if matches:
+            local_findings.append(f"Spam di sub-halaman ({link}): {', '.join(matches[:5])}")
+        if idx < 3:
+            norm_resp = _fetch(link, PERSONAS[0][1])
+            if norm_resp and norm_resp.status_code == 200:
+                if _extract_title(norm_resp.text) != _extract_title(bot_resp.text):
+                    local_findings.append(f"Cloaking sub-halaman terdeteksi: {link}")
+        return True, local_findings
+
+    def _probe_path(path: str) -> tuple[str, requests.Response | None]:
+        return path, _fetch(f"{url}{path}", PERSONAS[1][1])
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        sub_results = list(pool.map(_scan_subpage, enumerate(internal_links)))
+        probe_results = list(pool.map(_probe_path, probe_paths))
+
+    subpages_checked = 0
+    for ok, sub_findings in sub_results:
+        if ok:
+            subpages_checked += 1
+        if sub_findings:
+            report.status = "TERINFEKSI"
+            report.findings.extend(sub_findings)
+
+    doorway_hits: list[str] = []
+    for path, resp in probe_results:
+        if not resp or resp.status_code != 200:
+            continue
+        if path in ("/wp-content/uploads/", "/wp-content/plugins/") and "Index of /" in resp.text:
+            if report.status == "AMAN":
+                report.status = "WASPADA"
+            report.findings.append(f"Directory listing terbuka pada {path}")
+        elif path not in ("/wp-content/uploads/", "/wp-content/plugins/"):
+            if GAMBLING_PATTERN.findall(resp.text):
+                report.status = "TERINFEKSI"
+                doorway_hits.append(path)
     if doorway_hits:
         report.findings.append(f"Halaman doorway judi aktif: {', '.join(doorway_hits)}")
 
@@ -479,18 +480,19 @@ def _check_subpages_and_backdoor_paths(url: str, html: str, report: ScanReport) 
 
 
 def scan_domain(domain: str) -> ScanReport:
-    """Run all 6 inspection layers on a single domain."""
+    """Run all 18 parallel inspection layers on a single domain."""
     url = normalize_url(domain)
     report = ScanReport(url=url)
 
-    html = _check_cloaking_and_keywords(url, report)
-    if html is None:
+    html, normal_resp = _check_cloaking_and_keywords(url, report)
+    if html is None or normal_resp is None:
         return report
 
-    _check_external_scripts_and_css(url, html, report)
-    _check_inline_threats(url, html, report)
-    _check_outbound_and_noscript(url, html, report)
-    _check_feeds_and_headers(url, report)
-    _check_sitemaps_and_wp_api(url, report)
-    _check_subpages_and_backdoor_paths(url, html, report)
+    soup = BeautifulSoup(html, "html.parser")
+    _check_external_scripts_and_css(url, soup, report)
+    _check_inline_and_outbound(url, soup, report)
+    _check_feeds_sitemaps_and_api(url, normal_resp, report)
+    _check_subpages_and_backdoor_paths(url, soup, report)
+
+    report.findings = list(dict.fromkeys(report.findings))
     return report
