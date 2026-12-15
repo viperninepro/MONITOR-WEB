@@ -14,7 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter
 
-REQUEST_TIMEOUT = 9
+REQUEST_TIMEOUT = 5
 
 GAMBLING_PATTERN = re.compile(
     r"\b("
@@ -504,30 +504,19 @@ def _extract_internal_links(base_url: str, html: str, seen: set[str], limit: int
 
 
 def _check_2hop_and_doorways(url: str, html: str, report: ScanReport) -> None:
-    """3-hop BFS crawler (up to 100 internal pages) + doorway/query-cloaking + http/www consistency."""
+    """2-hop fast BFS crawler (up to 30 internal pages) + doorway/query-cloaking + http check."""
     seen = {url, f"{url}/"}
-    hop1_links = _extract_internal_links(url, html, seen, limit=25)
+    hop1_links = _extract_internal_links(url, html, seen, limit=15)
 
     all_links = list(hop1_links)
-    hop2_frontier: list[str] = []
     if hop1_links:
         with ThreadPoolExecutor(max_workers=10) as pool:
-            hop1_resps = list(pool.map(lambda l: _fetch(l, PERSONAS[1][1]), hop1_links[:15]))
+            hop1_resps = list(pool.map(lambda l: _fetch(l, PERSONAS[1][1]), hop1_links[:8]))
         for resp in hop1_resps:
             if resp and resp.status_code == 200:
-                more = _extract_internal_links(url, resp.text, seen, limit=100 - len(all_links))
+                more = _extract_internal_links(url, resp.text, seen, limit=30 - len(all_links))
                 all_links.extend(more)
-                hop2_frontier.extend(more)
-                if len(all_links) >= 100:
-                    break
-    if len(all_links) < 100 and hop2_frontier:
-        with ThreadPoolExecutor(max_workers=10) as pool:
-            hop2_resps = list(pool.map(lambda l: _fetch(l, PERSONAS[1][1]), hop2_frontier[:15]))
-        for resp in hop2_resps:
-            if resp and resp.status_code == 200:
-                more = _extract_internal_links(url, resp.text, seen, limit=100 - len(all_links))
-                all_links.extend(more)
-                if len(all_links) >= 100:
+                if len(all_links) >= 30:
                     break
 
     probe_paths = (
@@ -581,8 +570,8 @@ def _check_2hop_and_doorways(url: str, html: str, report: ScanReport) -> None:
     def _probe_path(path: str) -> tuple[str, requests.Response | None]:
         return path, _fetch(f"{url}{path}", PERSONAS[1][1])
 
-    with ThreadPoolExecutor(max_workers=15) as pool:
-        sub_results = list(pool.map(_scan_subpage, enumerate(all_links[:100])))
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        sub_results = list(pool.map(_scan_subpage, enumerate(all_links[:30])))
         probe_results = list(pool.map(_probe_path, probe_paths))
 
     subpages_checked = 0
@@ -713,7 +702,7 @@ def _check_search_index_and_archive(url: str, report: ScanReport) -> None:
             f"https://web.archive.org/cdx/search/cdx?url={quote_plus(host)}/*"
             "&output=json&fl=original&filter=statuscode:200&collapse=urlkey&limit=300"
         )
-        cdx_resp = _get_session().get(cdx_url, timeout=6)
+        cdx_resp = _get_session().get(cdx_url, timeout=3.5)
         if cdx_resp.status_code == 200:
             rows = cdx_resp.json()[1:]
             suspect_urls = [
@@ -732,7 +721,7 @@ def _check_search_index_and_archive(url: str, report: ScanReport) -> None:
 
 
 def scan_domain(domain: str) -> ScanReport:
-    """Run all 24 parallel ultra-deep inspection layers on a single domain."""
+    """Run all 30 inspection layers concurrently on a single domain."""
     url = normalize_url(domain)
     report = ScanReport(url=url)
 
@@ -741,11 +730,15 @@ def scan_domain(domain: str) -> ScanReport:
         return report
 
     soup = BeautifulSoup(html, "html.parser")
-    _check_external_scripts_and_css(url, soup, report)
     _check_inline_and_outbound(url, soup, report)
-    _check_feeds_sitemaps_and_api(url, normal_resp, report)
-    _check_2hop_and_doorways(url, html, report)
-    _check_search_index_and_archive(url, report)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_ext = pool.submit(_check_external_scripts_and_css, url, soup, report)
+        f_api = pool.submit(_check_feeds_sitemaps_and_api, url, normal_resp, report)
+        f_crawl = pool.submit(_check_2hop_and_doorways, url, html, report)
+        f_idx = pool.submit(_check_search_index_and_archive, url, report)
+        for fut in (f_ext, f_api, f_crawl, f_idx):
+            fut.result()
 
     report.findings = list(dict.fromkeys(report.findings))
     return report
