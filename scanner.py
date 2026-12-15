@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import threading
@@ -292,6 +293,39 @@ def _check_inline_and_outbound(url: str, soup: BeautifulSoup, report: ScanReport
                 report.status = "TERINFEKSI"
                 report.findings.append(f"JS redirect ke luar domain: {redir_m.group(1)}")
 
+        # Lapis 27: Decode inline base64 payloads & hex escapes before scanning
+        for b64_m in re.findall(r"(?:atob\(['\"]|base64,)([A-Za-z0-9+/=]{24,})", code):
+            try:
+                decoded = base64.b64decode(b64_m).decode("utf-8", errors="ignore")
+                if GAMBLING_PATTERN.search(decoded) or SUSPICIOUS_JS_PATTERN.search(decoded):
+                    report.status = "TERINFEKSI"
+                    report.findings.append("Payload Base64 tersembunyi berisi skrip/konten judi!")
+            except Exception:
+                pass
+        if "\\x" in code:
+            try:
+                unescaped = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), code)
+                if GAMBLING_PATTERN.search(unescaped) or SUSPICIOUS_JS_PATTERN.search(unescaped):
+                    report.status = "TERINFEKSI"
+                    report.findings.append("Payload Hex-encoded berisi skrip/konten judi!")
+            except Exception:
+                pass
+
+    # Lapis 29: Check canonical, og:url, og:description, and meta description hijack
+    for tag in soup.find_all("link", rel=lambda v: v and "canonical" in [x.lower() for x in v]):
+        chref = (tag.get("href") or "").strip()
+        if chref.startswith(("http://", "https://")):
+            chost = urlparse(chref).netloc.lower()
+            if chost != base_host and not chost.endswith(".unej.ac.id"):
+                report.status = "TERINFEKSI"
+                report.findings.append(f"Canonical URL dibajak ke domain asing: {chref}")
+    for mtag in soup.find_all("meta"):
+        mcontent = mtag.get("content") or ""
+        mmatches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(mcontent)))
+        if len(mmatches) >= 2:
+            report.status = "TERINFEKSI"
+            report.findings.append(f"Meta tag SEO dibajak ({mtag.get('name') or mtag.get('property')}): {', '.join(mmatches[:4])}")
+
     hidden_ext_links: list[str] = []
     for tag in soup.find_all(style=True):
         if not INLINE_HIDDEN_STYLE.search(tag.get("style", "")):
@@ -361,8 +395,13 @@ def _check_feeds_sitemaps_and_api(url: str, normal_resp: requests.Response, repo
         "/sitemap_index.xml",
         "/wp-json/wp/v2/posts?per_page=15",
         "/wp-json/wp/v2/pages?per_page=15",
+        "/wp-json/wp/v2/comments?per_page=20",
+        "/wp-json/wp/v2/users?per_page=20",
         "/.git/HEAD",
         "/.env",
+        "/wp-config.php.bak",
+        "/wp-config.php~",
+        "/wp-content/debug.log",
     )
     with ThreadPoolExecutor(max_workers=len(paths)) as pool:
         responses = list(pool.map(lambda p: (p, _fetch(f"{url}{p}")), paths))
@@ -382,6 +421,13 @@ def _check_feeds_sitemaps_and_api(url: str, normal_resp: requests.Response, repo
         elif path == "/.env" and ("DB_PASSWORD=" in resp.text or "APP_KEY=" in resp.text):
             report.status = "TERINFEKSI"
             report.findings.append("File /.env terekspos ke publik!")
+        elif path in ("/wp-config.php.bak", "/wp-config.php~") and "DB_PASSWORD" in resp.text:
+            report.status = "TERINFEKSI"
+            report.findings.append(f"Backup konfigurasi terekspos ({path})!")
+        elif path == "/wp-content/debug.log" and ("PHP " in resp.text or "Stack trace:" in resp.text):
+            if report.status == "AMAN":
+                report.status = "WASPADA"
+            report.findings.append("File /wp-content/debug.log terekspos ke publik!")
         elif path in ("/feed/", "/comments/feed/"):
             matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(resp.text)))
             _classify_keyword_hit(matches, report, f"RSS Feed ({path})", resp.text)
@@ -405,6 +451,12 @@ def _check_feeds_sitemaps_and_api(url: str, normal_resp: requests.Response, repo
                 continue
             wp_api_ok.append(path.split("?")[0].split("/")[-1])
             for item in items:
+                if "users" in path:
+                    uname = str(item.get("name", "")) + " " + str(item.get("slug", ""))
+                    if GAMBLING_PATTERN.search(uname):
+                        report.status = "TERINFEKSI"
+                        report.findings.append(f"Username WP mencurigakan: {uname.strip()}")
+                    continue
                 content = (
                     item.get("title", {}).get("rendered", "")
                     + " "
@@ -452,19 +504,30 @@ def _extract_internal_links(base_url: str, html: str, seen: set[str], limit: int
 
 
 def _check_2hop_and_doorways(url: str, html: str, report: ScanReport) -> None:
-    """2-hop BFS crawler (up to 50 internal pages) + 20 doorway/query-cloaking probes."""
+    """3-hop BFS crawler (up to 100 internal pages) + doorway/query-cloaking + http/www consistency."""
     seen = {url, f"{url}/"}
-    hop1_links = _extract_internal_links(url, html, seen, limit=18)
+    hop1_links = _extract_internal_links(url, html, seen, limit=25)
 
     all_links = list(hop1_links)
+    hop2_frontier: list[str] = []
     if hop1_links:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            hop1_resps = list(pool.map(lambda l: _fetch(l, PERSONAS[1][1]), hop1_links[:10]))
-        for link, resp in zip(hop1_links[:10], hop1_resps):
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            hop1_resps = list(pool.map(lambda l: _fetch(l, PERSONAS[1][1]), hop1_links[:15]))
+        for resp in hop1_resps:
             if resp and resp.status_code == 200:
-                more = _extract_internal_links(url, resp.text, seen, limit=50 - len(all_links))
+                more = _extract_internal_links(url, resp.text, seen, limit=100 - len(all_links))
                 all_links.extend(more)
-                if len(all_links) >= 50:
+                hop2_frontier.extend(more)
+                if len(all_links) >= 100:
+                    break
+    if len(all_links) < 100 and hop2_frontier:
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            hop2_resps = list(pool.map(lambda l: _fetch(l, PERSONAS[1][1]), hop2_frontier[:15]))
+        for resp in hop2_resps:
+            if resp and resp.status_code == 200:
+                more = _extract_internal_links(url, resp.text, seen, limit=100 - len(all_links))
+                all_links.extend(more)
+                if len(all_links) >= 100:
                     break
 
     probe_paths = (
@@ -504,8 +567,8 @@ def _check_2hop_and_doorways(url: str, html: str, report: ScanReport) -> None:
     def _probe_path(path: str) -> tuple[str, requests.Response | None]:
         return path, _fetch(f"{url}{path}", PERSONAS[1][1])
 
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        sub_results = list(pool.map(_scan_subpage, enumerate(all_links[:50])))
+    with ThreadPoolExecutor(max_workers=15) as pool:
+        sub_results = list(pool.map(_scan_subpage, enumerate(all_links[:100])))
         probe_results = list(pool.map(_probe_path, probe_paths))
 
     subpages_checked = 0
@@ -533,8 +596,18 @@ def _check_2hop_and_doorways(url: str, html: str, report: ScanReport) -> None:
         report.findings.append(f"Halaman doorway/query judi aktif: {', '.join(doorway_hits)}")
 
     report.details.append(
-        f"Deep Crawl (2-Hop): {subpages_checked} sub-halaman + {len(probe_paths)} path doorway diperiksa"
+        f"Deep Crawl (3-Hop): {subpages_checked} sub-halaman + {len(probe_paths)} path doorway diperiksa"
     )
+
+    # Lapis 30: Check HTTP (non-HTTPS) variant for hidden redirect hijacking
+    http_url = url.replace("https://", "http://", 1)
+    http_resp = _fetch(http_url, PERSONAS[1][1])
+    if http_resp and http_resp.url:
+        http_host = urlparse(http_resp.url).netloc.lower()
+        base_host = urlparse(url).netloc.lower()
+        if http_host != base_host and not http_host.endswith(".unej.ac.id"):
+            report.status = "TERINFEKSI"
+            report.findings.append(f"Versi HTTP me-redirect ke luar domain: {http_resp.url}")
 
 
 def _check_search_index_and_archive(url: str, report: ScanReport) -> None:
