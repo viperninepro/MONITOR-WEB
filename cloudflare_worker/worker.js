@@ -27,11 +27,9 @@ const REPLY_KEYBOARD = {
   resize_keyboard: true,
 };
 
-function isChatAllowed(chatId, env) {
-  const raw = (env.ALLOWED_CHAT_ID || "").trim();
-  if (!raw) return true;
-  const allowed = raw.split(",").map((s) => s.trim()).filter(Boolean);
-  return allowed.includes(String(chatId));
+function isChatAllowed(_chatId, _env) {
+  // Public mode: allow all Telegram accounts to interact with the bot
+  return true;
 }
 
 export default {
