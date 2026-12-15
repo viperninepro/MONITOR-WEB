@@ -1,0 +1,234 @@
+"""6-layer external scanner for detecting gambling malware, cloaking, and hidden link injections."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+REQUEST_TIMEOUT = 12
+
+GAMBLING_PATTERN = re.compile(
+    r"\b("
+    r"slot|gacor|judi|judol|togel|maxwin|scatter|sbobet|bandar|"
+    r"pragmatic|pgsoft|slot88|zeus|poker|casino|rtp\s*live|"
+    r"link\s*alternatif|deposit\s*pulsa|mix\s*parlay|score808|"
+    r"bandar\s*togel|situs\s*resmi|bo\s*terpercaya"
+    r")\b",
+    re.I,
+)
+
+SUSPICIOUS_JS_PATTERN = re.compile(
+    r"(linkdukkan|createElement\(['\"]a['\"]\)|rel\s*=\s*['\"]sponsored['\"]|"
+    r"eval\s*\(\s*atob|fromCharCode|document\.write\s*\(\s*unescape)",
+    re.I,
+)
+
+HIDDEN_CSS_PATTERN = re.compile(
+    r"(\.[a-z0-9_-]+\s*\{[^}]*(?:display\s*:\s*none|visibility\s*:\s*hidden|"
+    r"opacity\s*:\s*0|left\s*:\s*-\d{3,}px)[^}]*\})",
+    re.I,
+)
+
+TRUSTED_SCRIPT_DOMAINS = (
+    "cdnjs.cloudflare.com",
+    "cdn.jsdelivr.net",
+    "unpkg.com",
+    "ajax.googleapis.com",
+    "code.jquery.com",
+    "stackpath.bootstrapcdn.com",
+    "maxcdn.bootstrapcdn.com",
+    "s.w.org",
+    "stats.wp.com",
+    "youtube.com",
+    "www.youtube.com",
+    "static.cloudflareinsights.com",
+)
+
+PERSONAS = [
+    ("Normal", {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}),
+    ("SearchBot", {"User-Agent": "Googlebot/2.1 (+http://www.google.com/bot.html)"}),
+    ("BingBot", {"User-Agent": "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)"}),
+    (
+        "MobileReferer",
+        {
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36",
+            "Referer": "https://www.google.com/",
+        },
+    ),
+]
+
+
+@dataclass
+class ScanReport:
+    """Structured security scan result for a single domain."""
+
+    url: str
+    status: str = "AMAN"  # AMAN | WASPADA | TERINFEKSI | ERROR
+    findings: list[str] = field(default_factory=list)
+    title: str = "-"
+
+
+def normalize_url(domain: str) -> str:
+    """Ensure a domain string has an https:// scheme and no trailing slash."""
+    cleaned = domain.strip().rstrip("/")
+    if not cleaned.startswith(("http://", "https://")):
+        cleaned = f"https://{cleaned}"
+    return cleaned
+
+
+def _extract_title(html: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.title and soup.title.string:
+        return " ".join(soup.title.string.split())
+    return "-"
+
+
+def _fetch(url: str, headers: dict[str, str] | None = None) -> requests.Response | None:
+    try:
+        return requests.get(
+            url,
+            headers=headers or PERSONAS[0][1],
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=True,
+        )
+    except requests.RequestException:
+        return None
+
+
+def _check_cloaking_and_keywords(url: str, report: ScanReport) -> str | None:
+    """Compare responses across normal and bot personas to catch cloaking."""
+    baseline_html: str | None = None
+    baseline_len = 0
+    baseline_title = "-"
+
+    for label, headers in PERSONAS:
+        resp = _fetch(url, headers)
+        if resp is None:
+            if label == "Normal":
+                report.status = "ERROR"
+                report.findings.append("Gagal terhubung ke server (timeout/SSL/DNS).")
+                return None
+            continue
+
+        html = resp.text
+        title = _extract_title(html)
+        matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(html)))
+
+        if label == "Normal":
+            baseline_html = html
+            baseline_len = len(html)
+            baseline_title = title
+            report.title = title
+            if resp.url and urlparse(resp.url).netloc != urlparse(url).netloc:
+                report.status = "WASPADA"
+                report.findings.append(f"Redirect ke domain lain: {resp.url}")
+        else:
+            size_diff = abs(len(html) - baseline_len)
+            if title != baseline_title or (baseline_len > 0 and size_diff > max(5000, baseline_len * 0.25)):
+                report.status = "TERINFEKSI" if matches else "WASPADA"
+                report.findings.append(
+                    f"Indikasi Cloaking pada {label}: title='{title[:80]}', "
+                    f"selisih ukuran={size_diff} byte"
+                )
+
+        if matches:
+            report.status = "TERINFEKSI"
+            report.findings.append(f"Kata kunci judi pada {label}: {', '.join(matches[:8])}")
+
+    return baseline_html
+
+
+def _check_external_scripts_and_css(url: str, html: str, report: ScanReport) -> None:
+    """Inspect external scripts for dormant link injection and hidden CSS blocks."""
+    base_host = urlparse(url).netloc
+    soup = BeautifulSoup(html, "html.parser")
+
+    for style_tag in soup.find_all("style"):
+        css_text = style_tag.string or ""
+        if HIDDEN_CSS_PATTERN.search(css_text) and ("link" in css_text.lower() or "seo" in css_text.lower()):
+            if report.status == "AMAN":
+                report.status = "WASPADA"
+            report.findings.append(f"CSS menyembunyikan elemen link mencurigakan: {css_text[:100]}")
+
+    for script in soup.find_all("script", src=True):
+        src = script["src"].strip()
+        if not src.startswith(("http://", "https://")):
+            continue
+        script_host = urlparse(src).netloc.lower()
+        if script_host == base_host or any(script_host.endswith(d) for d in TRUSTED_SCRIPT_DOMAINS):
+            continue
+
+        js_resp = _fetch(src)
+        if js_resp and js_resp.status_code == 200:
+            if SUSPICIOUS_JS_PATTERN.search(js_resp.text) or GAMBLING_PATTERN.search(js_resp.text):
+                report.status = "TERINFEKSI"
+                report.findings.append(f"Skrip eksternal berbahaya terdeteksi: {src}")
+            else:
+                if report.status == "AMAN":
+                    report.status = "WASPADA"
+                report.findings.append(f"Skrip eksternal di luar whitelist: {src}")
+        else:
+            if report.status == "AMAN":
+                report.status = "WASPADA"
+            report.findings.append(f"Skrip eksternal tidak dikenal (gagal diakses): {src}")
+
+    for iframe in soup.find_all("iframe", src=True):
+        src = iframe["src"].strip()
+        if not src.startswith(("http://", "https://")):
+            continue
+        iframe_host = urlparse(src).netloc.lower()
+        if iframe_host != base_host and not any(iframe_host.endswith(d) for d in TRUSTED_SCRIPT_DOMAINS):
+            if report.status == "AMAN":
+                report.status = "WASPADA"
+            report.findings.append(f"Iframe eksternal di luar whitelist: {src}")
+
+
+def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
+    """Scan robots.txt, sitemaps, and public WordPress REST API for spam."""
+    for path in ("/robots.txt", "/wp-sitemap.xml", "/sitemap.xml"):
+        resp = _fetch(f"{url}{path}")
+        if resp and resp.status_code == 200:
+            matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(resp.text)))
+            if matches:
+                report.status = "TERINFEKSI"
+                report.findings.append(f"Spam terdeteksi di {path}: {', '.join(matches[:6])}")
+
+    for ep in ("/wp-json/wp/v2/posts?per_page=15", "/wp-json/wp/v2/pages?per_page=15"):
+        resp = _fetch(f"{url}{ep}")
+        if resp and resp.status_code == 200:
+            try:
+                items = resp.json()
+            except ValueError:
+                continue
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                content = (
+                    item.get("title", {}).get("rendered", "")
+                    + " "
+                    + item.get("content", {}).get("rendered", "")
+                )
+                matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(content)))
+                if matches:
+                    report.status = "TERINFEKSI"
+                    report.findings.append(
+                        f"Konten WP API mencurigakan ({item.get('link', ep)}): {', '.join(matches[:5])}"
+                    )
+
+
+def scan_domain(domain: str) -> ScanReport:
+    """Run all 6 inspection layers on a single domain."""
+    url = normalize_url(domain)
+    report = ScanReport(url=url)
+
+    html = _check_cloaking_and_keywords(url, report)
+    if html is None:
+        return report
+
+    _check_external_scripts_and_css(url, html, report)
+    _check_sitemaps_and_wp_api(url, report)
+    return report

@@ -1,0 +1,78 @@
+"""One-shot weekly security report runner for GitHub Actions / cron."""
+
+from __future__ import annotations
+
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+import pytz
+import requests
+
+from scanner import ScanReport, scan_domain
+
+TIMEZONE = pytz.timezone(os.getenv("TIMEZONE", "Asia/Jakarta"))
+DOMAINS_FILE = Path(__file__).parent / "domains.json"
+
+
+def _load_domains() -> list[str]:
+    if not DOMAINS_FILE.exists():
+        return []
+    return json.loads(DOMAINS_FILE.read_text(encoding="utf-8")).get("domains", [])
+
+
+def _format_report(reports: list[ScanReport]) -> str:
+    now_str = datetime.now(TIMEZONE).strftime("%d %b %Y %H:%M WIB")
+    icons = {"AMAN": "✅", "WASPADA": "⚠️", "TERINFEKSI": "🚨", "ERROR": "❌"}
+    lines = [f"🛡️ *Laporan Mingguan Keamanan Website*\n🕒 {now_str}\n"]
+
+    for rep in reports:
+        icon = icons.get(rep.status, "❔")
+        lines.append(f"{icon} *{rep.status}* — `{rep.url}`")
+        if rep.findings:
+            for item in rep.findings[:5]:
+                lines.append(f"   • {item}")
+        else:
+            lines.append("   • Bersih (6 lapis pengecekan eksternal lolos)")
+        lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def _send_telegram(token: str, chat_id: str, text: str) -> None:
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    resp = requests.post(
+        url,
+        json={
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "Markdown",
+            "disable_web_page_preview": True,
+        },
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
+def main() -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID wajib diisi.")
+
+    domains = _load_domains()
+    if not domains:
+        raise RuntimeError("Daftar domain di domains.json kosong.")
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        reports = list(pool.map(scan_domain, domains))
+
+    message = _format_report(reports)
+    _send_telegram(token, chat_id, message)
+    print(message)
+
+
+if __name__ == "__main__":
+    main()
