@@ -1,5 +1,5 @@
 /**
- * Cloudflare Worker: Instant Telegram Webhook for MONITOR-WEB
+ * Cloudflare Worker: Interactive Telegram Webhook for MONITOR-WEB
  *
  * Environment Variables / Secrets required in Cloudflare Worker:
  * - TELEGRAM_BOT_TOKEN : Token bot Telegram (@monitorwebunej_bot)
@@ -8,6 +8,24 @@
  * - GITHUB_REPO        : "viperninepro/MONITOR-WEB"
  * - WEBHOOK_SECRET     : (Opsional) Secret token untuk validasi header Telegram
  */
+
+const MENU_KEYBOARD = {
+  inline_keyboard: [
+    [{ text: "🔍 Scan Semua Domain", callback_data: "scan_all" }],
+    [
+      { text: "📋 Daftar & Pilih Domain", callback_data: "list_domains" },
+      { text: "➕ Tambah Domain", callback_data: "prompt_add" },
+    ],
+  ],
+};
+
+const REPLY_KEYBOARD = {
+  keyboard: [
+    [{ text: "🔍 Scan Semua" }, { text: "📋 Daftar Domain" }],
+    [{ text: "➕ Tambah Domain" }, { text: "🏠 Menu" }],
+  ],
+  resize_keyboard: true,
+};
 
 export default {
   async fetch(request, env) {
@@ -34,6 +52,11 @@ export default {
       return new Response("Bad Request", { status: 400 });
     }
 
+    if (update.callback_query) {
+      await handleCallback(update.callback_query, env);
+      return new Response("OK", { status: 200 });
+    }
+
     const msg = update.message;
     if (!msg || !msg.text) {
       return new Response("OK", { status: 200 });
@@ -44,75 +67,189 @@ export default {
       return new Response("OK", { status: 200 });
     }
 
-    const parts = msg.text.trim().split(/\s+/);
-    const cmd = parts[0].split("@")[0].toLowerCase();
-    const arg = parts[1] || "";
-
-    try {
-      if (cmd === "/start" || cmd === "/help") {
-        await sendTelegram(
-          env,
-          chatId,
-          "🛡️ *MONITOR-WEB Bot (Cloudflare + GitHub)*\n\n" +
-            "Perintah tersedia:\n" +
-            "• `/list` — Lihat daftar domain\n" +
-            "• `/add <domain>` — Tambah domain ke `domains.json`\n" +
-            "• `/remove <domain>` — Hapus domain dari `domains.json`\n" +
-            "• `/scan` — Pindai semua domain sekarang\n" +
-            "• `/scan <domain>` — Pindai 1 domain sekarang\n\n" +
-            "Laporan rutin otomatis tetap berjalan setiap *Senin pukul 07:00 WIB*."
-        );
-      } else if (cmd === "/list") {
-        const { domains } = await getDomainsJson(env);
-        const text = domains.length
-          ? `📋 *Daftar Domain Terpantau (${domains.length}):*\n` +
-            domains.map((d, i) => `${i + 1}. \`${d}\``).join("\n")
-          : "Daftar domain kosong. Gunakan `/add <domain>`.";
-        await sendTelegram(env, chatId, text);
-      } else if (cmd === "/add") {
-        if (!arg) {
-          await sendTelegram(env, chatId, "Contoh: `/add https://ilkom.unej.ac.id`");
-          return new Response("OK", { status: 200 });
-        }
-        const url = normalizeUrl(arg);
-        const { domains, sha } = await getDomainsJson(env);
-        if (domains.includes(url)) {
-          await sendTelegram(env, chatId, `Domain \`${url}\` sudah ada di daftar.`);
-          return new Response("OK", { status: 200 });
-        }
-        domains.push(url);
-        domains.sort();
-        await saveDomainsJson(env, domains, sha, `chore: add ${url} via Telegram`);
-        await sendTelegram(env, chatId, `✅ Berhasil menambahkan \`${url}\` ke monitoring.`);
-      } else if (cmd === "/remove") {
-        if (!arg) {
-          await sendTelegram(env, chatId, "Contoh: `/remove https://ilkom.unej.ac.id`");
-          return new Response("OK", { status: 200 });
-        }
-        const url = normalizeUrl(arg);
-        const { domains, sha } = await getDomainsJson(env);
-        if (!domains.includes(url)) {
-          await sendTelegram(env, chatId, `Domain \`${url}\` tidak ditemukan di daftar.`);
-          return new Response("OK", { status: 200 });
-        }
-        const updated = domains.filter((d) => d !== url);
-        await saveDomainsJson(env, updated, sha, `chore: remove ${url} via Telegram`);
-        await sendTelegram(env, chatId, `🗑️ Berhasil menghapus \`${url}\` dari monitoring.`);
-      } else if (cmd === "/scan") {
-        const target = arg ? normalizeUrl(arg) : "";
-        await triggerWorkflow(env, target);
-        const note = target
-          ? `🔍 Memicu pemindaian untuk \`${target}\`... Hasil akan dikirim ke sini dalam ~30 detik.`
-          : "🔍 Memicu pemindaian semua domain... Hasil akan dikirim ke sini dalam ~30 detik.";
-        await sendTelegram(env, chatId, note);
-      }
-    } catch (err) {
-      await sendTelegram(env, chatId, `❌ Terjadi error: \`${err.message}\``);
-    }
-
+    await handleMessage(msg, chatId, env);
     return new Response("OK", { status: 200 });
   },
 };
+
+async function handleMessage(msg, chatId, env) {
+  const rawText = msg.text.trim();
+
+  // Handle reply to ForceReply "Tambah Domain"
+  if (
+    msg.reply_to_message &&
+    msg.reply_to_message.text &&
+    msg.reply_to_message.text.includes("Ketik domain yang ingin ditambahkan") &&
+    !rawText.startsWith("/")
+  ) {
+    await addDomainFlow(env, chatId, rawText.split(/\s+/)[0]);
+    return;
+  }
+
+  // Map Reply Keyboard button texts
+  if (rawText === "🔍 Scan Semua") {
+    await triggerScanFlow(env, chatId, "");
+    return;
+  }
+  if (rawText === "📋 Daftar Domain") {
+    await sendDomainList(env, chatId);
+    return;
+  }
+  if (rawText === "➕ Tambah Domain") {
+    await sendTelegram(
+      env,
+      chatId,
+      "➕ Ketik domain yang ingin ditambahkan (contoh: `fkip.unej.ac.id`):",
+      { force_reply: true, selective: true }
+    );
+    return;
+  }
+  if (rawText === "🏠 Menu") {
+    await sendMainMenu(env, chatId);
+    return;
+  }
+
+  const parts = rawText.split(/\s+/);
+  const cmd = parts[0].split("@")[0].toLowerCase();
+  const arg = parts[1] || "";
+
+  try {
+    if (cmd === "/start" || cmd === "/help" || cmd === "/menu") {
+      await sendMainMenu(env, chatId);
+    } else if (cmd === "/list") {
+      await sendDomainList(env, chatId);
+    } else if (cmd === "/add") {
+      if (!arg) {
+        await sendTelegram(
+          env,
+          chatId,
+          "➕ Ketik domain yang ingin ditambahkan (contoh: `fkip.unej.ac.id`):",
+          { force_reply: true, selective: true }
+        );
+        return;
+      }
+      await addDomainFlow(env, chatId, arg);
+    } else if (cmd === "/remove") {
+      if (!arg) {
+        await sendDomainList(env, chatId);
+        return;
+      }
+      await removeDomainFlow(env, chatId, arg);
+    } else if (cmd === "/scan") {
+      await triggerScanFlow(env, chatId, arg);
+    }
+  } catch (err) {
+    await sendTelegram(env, chatId, `❌ Terjadi error: \`${err.message}\``);
+  }
+}
+
+async function handleCallback(cb, env) {
+  const chatId = String(cb.message?.chat?.id || "");
+  if (env.ALLOWED_CHAT_ID && chatId !== String(env.ALLOWED_CHAT_ID).trim()) {
+    await answerCallback(env, cb.id, "Tidak diizinkan");
+    return;
+  }
+
+  const data = cb.data || "";
+  await answerCallback(env, cb.id);
+
+  try {
+    if (data === "menu") {
+      await sendMainMenu(env, chatId);
+    } else if (data === "scan_all") {
+      await triggerScanFlow(env, chatId, "");
+    } else if (data === "list_domains") {
+      await sendDomainList(env, chatId);
+    } else if (data === "prompt_add") {
+      await sendTelegram(
+        env,
+        chatId,
+        "➕ Ketik domain yang ingin ditambahkan (contoh: `fkip.unej.ac.id`):",
+        { force_reply: true, selective: true }
+      );
+    } else if (data.startsWith("s:")) {
+      await triggerScanFlow(env, chatId, data.slice(2));
+    } else if (data.startsWith("d:")) {
+      await removeDomainFlow(env, chatId, data.slice(2));
+    }
+  } catch (err) {
+    await sendTelegram(env, chatId, `❌ Terjadi error: \`${err.message}\``);
+  }
+}
+
+async function sendMainMenu(env, chatId) {
+  await sendTelegram(
+    env,
+    chatId,
+    "🛡️ *MONITOR-WEB UNEJ (18 Lapis Super Deep)*\n\n" +
+      "Pilih aksi lewat tombol di bawah ini.\n" +
+      "Laporan rutin otomatis berjalan setiap *Senin pukul 07:00 WIB*.",
+    MENU_KEYBOARD
+  );
+  // Ensure bottom reply keyboard is active
+  await sendTelegram(env, chatId, "⌨️ Tombol cepat aktif di bawah layar.", REPLY_KEYBOARD);
+}
+
+async function sendDomainList(env, chatId) {
+  const { domains } = await getDomainsJson(env);
+  if (!domains.length) {
+    await sendTelegram(env, chatId, "Daftar domain masih kosong.", MENU_KEYBOARD);
+    return;
+  }
+
+  const rows = domains.map((d) => {
+    const host = new URL(d).hostname;
+    return [
+      { text: `🔍 ${host}`, callback_data: `s:${host}`.slice(0, 64) },
+      { text: "🗑️ Hapus", callback_data: `d:${host}`.slice(0, 64) },
+    ];
+  });
+  rows.push([
+    { text: "🔄 Refresh", callback_data: "list_domains" },
+    { text: "🏠 Menu", callback_data: "menu" },
+  ]);
+
+  await sendTelegram(
+    env,
+    chatId,
+    `📋 *Daftar Domain Terpantau (${domains.length}):*\nTap nama domain untuk langsung *Scan*, atau *Hapus* untuk menghapus.`,
+    { inline_keyboard: rows }
+  );
+}
+
+async function addDomainFlow(env, chatId, rawDomain) {
+  const url = normalizeUrl(rawDomain);
+  const { domains, sha } = await getDomainsJson(env);
+  if (domains.includes(url)) {
+    await sendTelegram(env, chatId, `Domain \`${url}\` sudah ada di daftar.`, MENU_KEYBOARD);
+    return;
+  }
+  domains.push(url);
+  domains.sort();
+  await saveDomainsJson(env, domains, sha, `chore: add ${url} via Telegram`);
+  await sendTelegram(env, chatId, `✅ Berhasil menambahkan \`${url}\` ke monitoring.`, MENU_KEYBOARD);
+}
+
+async function removeDomainFlow(env, chatId, rawDomain) {
+  const url = normalizeUrl(rawDomain);
+  const { domains, sha } = await getDomainsJson(env);
+  if (!domains.includes(url)) {
+    await sendTelegram(env, chatId, `Domain \`${url}\` tidak ditemukan di daftar.`);
+    return;
+  }
+  const updated = domains.filter((d) => d !== url);
+  await saveDomainsJson(env, updated, sha, `chore: remove ${url} via Telegram`);
+  await sendTelegram(env, chatId, `🗑️ Berhasil menghapus \`${url}\` dari monitoring.`);
+}
+
+async function triggerScanFlow(env, chatId, rawDomain) {
+  const target = rawDomain ? normalizeUrl(rawDomain) : "";
+  await triggerWorkflow(env, target);
+  const note = target
+    ? `🔍 Memicu pemindaian 18 lapis untuk \`${target}\`...\nHasil akan dikirim ke sini dalam ~30 detik.`
+    : "🔍 Memicu pemindaian 18 lapis untuk *semua domain*...\nHasil akan dikirim ke sini dalam ~30–60 detik.";
+  await sendTelegram(env, chatId, note);
+}
 
 function normalizeUrl(input) {
   let u = input.trim().replace(/\/+$/, "");
@@ -224,16 +361,29 @@ async function handlePreview(reqUrl, env) {
   });
 }
 
-async function sendTelegram(env, chatId, text) {
-  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`;
+async function answerCallback(env, callbackQueryId, text = "") {
+  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`;
   await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-      parse_mode: "Markdown",
-      disable_web_page_preview: true,
-    }),
+    body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
+  });
+}
+
+async function sendTelegram(env, chatId, text, replyMarkup = null) {
+  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`;
+  const body = {
+    chat_id: chatId,
+    text,
+    parse_mode: "Markdown",
+    disable_web_page_preview: true,
+  };
+  if (replyMarkup) {
+    body.reply_markup = replyMarkup;
+  }
+  await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
   });
 }
