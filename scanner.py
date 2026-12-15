@@ -138,6 +138,30 @@ def _extract_title(html: str) -> str:
     return "-"
 
 
+def _extract_snippet(text: str) -> str:
+    """Return a short clean context snippet around the first gambling keyword match."""
+    m = GAMBLING_PATTERN.search(text)
+    if not m:
+        return ""
+    clean = " ".join(text[max(0, m.start() - 40) : min(len(text), m.end() + 40)].split())
+    return clean[:90]
+
+
+def _classify_keyword_hit(matches: list[str], report: ScanReport, source: str, text: str) -> None:
+    """Require >=2 distinct phrases for TERINFEKSI; single hit becomes WASPADA with snippet."""
+    if not matches:
+        return
+    snippet = _extract_snippet(text)
+    snippet_info = f' | "{snippet}"' if snippet else ""
+    if len(matches) >= 2:
+        report.status = "TERINFEKSI"
+        report.findings.append(f"Spam judi di {source}: {', '.join(matches[:6])}{snippet_info}")
+    else:
+        if report.status == "AMAN":
+            report.status = "WASPADA"
+        report.findings.append(f"1 kata kunci di {source} ({matches[0]}){snippet_info}")
+
+
 def _fetch(url: str, headers: dict[str, str] | None = None) -> requests.Response | None:
     try:
         return _get_session().get(
@@ -341,9 +365,7 @@ def _check_feeds_sitemaps_and_api(url: str, normal_resp: requests.Response, repo
 
         if path in ("/feed/", "/comments/feed/"):
             matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(resp.text)))
-            if matches:
-                report.status = "TERINFEKSI"
-                report.findings.append(f"Spam di RSS Feed ({path}): {', '.join(matches[:4])}")
+            _classify_keyword_hit(matches, report, f"RSS Feed ({path})", resp.text)
         elif path in ("/robots.txt", "/wp-sitemap.xml", "/sitemap.xml"):
             checked_paths.append(path)
             text_to_scan = resp.text
@@ -352,9 +374,7 @@ def _check_feeds_sitemaps_and_api(url: str, normal_resp: requests.Response, repo
                     line for line in resp.text.splitlines() if not line.lstrip().startswith("#")
                 )
             matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(text_to_scan)))
-            if matches:
-                report.status = "TERINFEKSI"
-                report.findings.append(f"Spam terdeteksi di {path}: {', '.join(matches[:6])}")
+            _classify_keyword_hit(matches, report, path, text_to_scan)
             if path.endswith(".xml"):
                 sub_sitemaps.extend(re.findall(r"<loc>\s*(https?://[^<\s]+\.xml)\s*</loc>", resp.text, re.I)[:3])
         elif path.startswith("/wp-json/"):
@@ -371,12 +391,9 @@ def _check_feeds_sitemaps_and_api(url: str, normal_resp: requests.Response, repo
                     + " "
                     + item.get("content", {}).get("rendered", "")
                 )
-                matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(content)))
-                if matches:
-                    report.status = "TERINFEKSI"
-                    report.findings.append(
-                        f"Konten WP API mencurigakan ({item.get('link', path)}): {', '.join(matches[:5])}"
-                    )
+                plain = BeautifulSoup(content, "html.parser").get_text(" ")
+                matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(plain)))
+                _classify_keyword_hit(matches, report, f"WP API ({item.get('link', path)})", plain)
 
     unique_sitemaps = list(dict.fromkeys(sub_sitemaps))[:5]
     if unique_sitemaps:
