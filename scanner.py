@@ -28,8 +28,8 @@ SUSPICIOUS_JS_PATTERN = re.compile(
 )
 
 HIDDEN_CSS_PATTERN = re.compile(
-    r"(\.[a-z0-9_-]+\s*\{[^}]*(?:display\s*:\s*none|visibility\s*:\s*hidden|"
-    r"opacity\s*:\s*0|left\s*:\s*-\d{3,}px)[^}]*\})",
+    r"(\.[a-z0-9_-]*(?:link|seo|sponsor|backlink|dukkan)[a-z0-9_-]*\s*\{[^}]*"
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0|left\s*:\s*-\d{3,}px)[^}]*\})",
     re.I,
 )
 
@@ -151,10 +151,11 @@ def _check_external_scripts_and_css(url: str, html: str, report: ScanReport) -> 
 
     for style_tag in soup.find_all("style"):
         css_text = style_tag.string or ""
-        if HIDDEN_CSS_PATTERN.search(css_text) and ("link" in css_text.lower() or "seo" in css_text.lower()):
+        css_match = HIDDEN_CSS_PATTERN.search(css_text)
+        if css_match:
             if report.status == "AMAN":
                 report.status = "WASPADA"
-            report.findings.append(f"CSS menyembunyikan elemen link mencurigakan: {css_text[:100]}")
+            report.findings.append(f"CSS menyembunyikan elemen link mencurigakan: {css_match.group(1)[:100]}")
 
     for script in soup.find_all("script", src=True):
         src = script["src"].strip()
