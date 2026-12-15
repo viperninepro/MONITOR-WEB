@@ -304,6 +304,58 @@ def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
     )
 
 
+def _check_subpages_and_backdoor_paths(url: str, html: str, report: ScanReport) -> None:
+    """Crawl top internal subpages for hidden spam and probe common doorway/listing paths."""
+    base_host = urlparse(url).netloc.lower()
+    soup = BeautifulSoup(html, "html.parser")
+
+    internal_links: list[str] = []
+    seen = {url, f"{url}/"}
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.startswith("/"):
+            href = f"{url}{href}"
+        if not href.startswith(("http://", "https://")):
+            continue
+        parsed = urlparse(href)
+        clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+        if parsed.netloc.lower() == base_host and clean not in seen and not parsed.path.lower().endswith(
+            (".jpg", ".jpeg", ".png", ".gif", ".pdf", ".zip", ".webp", ".svg")
+        ):
+            seen.add(clean)
+            internal_links.append(clean)
+        if len(internal_links) >= 5:
+            break
+
+    subpages_checked = 0
+    for link in internal_links:
+        resp = _fetch(link, PERSONAS[1][1])  # Check with SearchBot UA
+        if resp and resp.status_code == 200:
+            subpages_checked += 1
+            matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(resp.text)))
+            if matches:
+                report.status = "TERINFEKSI"
+                report.findings.append(f"Spam di sub-halaman ({link}): {', '.join(matches[:5])}")
+
+    doorway_hits: list[str] = []
+    for path in ("/slot/", "/gacor/", "/slot-gacor/", "/wp-content/uploads/"):
+        resp = _fetch(f"{url}{path}", PERSONAS[1][1])
+        if resp and resp.status_code == 200:
+            if path == "/wp-content/uploads/" and "Index of /" in resp.text:
+                if report.status == "AMAN":
+                    report.status = "WASPADA"
+                report.findings.append("Directory listing terbuka pada /wp-content/uploads/")
+            elif path != "/wp-content/uploads/":
+                matches = GAMBLING_PATTERN.findall(resp.text)
+                if matches:
+                    report.status = "TERINFEKSI"
+                    doorway_hits.append(path)
+    if doorway_hits:
+        report.findings.append(f"Halaman doorway judi aktif: {', '.join(doorway_hits)}")
+
+    report.details.append(f"Deep Crawl: {subpages_checked} sub-halaman & path doorway diperiksa")
+
+
 def scan_domain(domain: str) -> ScanReport:
     """Run all 6 inspection layers on a single domain."""
     url = normalize_url(domain)
@@ -316,4 +368,5 @@ def scan_domain(domain: str) -> ScanReport:
     _check_external_scripts_and_css(url, html, report)
     _check_inline_threats(url, html, report)
     _check_sitemaps_and_wp_api(url, report)
+    _check_subpages_and_backdoor_paths(url, html, report)
     return report
