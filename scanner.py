@@ -17,8 +17,9 @@ REQUEST_TIMEOUT = 10
 GAMBLING_PATTERN = re.compile(
     r"\b("
     r"slot\s*(?:gacor|online|88|777|138|303|5000|10000|demo|terpercaya|resmi|thailand|kamboja|server\s*thailand|qris|dana|ovo|gopay|deposit|nexus)|"
-    r"gacor|judol|maxwin|auto\s*maxwin|jp\s*paus|jackpot\s*paus|anti\s*rungkad|rungkad|"
-    r"pola\s*gacor|jam\s*gacor|bocoran\s*rtp|rtp\s*live|rtp\s*slot|info\s*rtp|"
+    r"(?:situs|link|pola|jam|server|info|apk|bo|game)\s+gacor|gacor\s+(?:maxwin|slot|jp|jackpot|scatter|pragmatic|x500)|"
+    r"judol|maxwin|auto\s*maxwin|jp\s*paus|jackpot\s*paus|slot\s+anti\s+rungkad|"
+    r"bocoran\s*rtp|rtp\s*live|rtp\s*slot|info\s*rtp|"
     r"scatter\s*(?:hitam|slot|gratis)|perkalian\s*x500|buy\s*spin|"
     r"mahjong\s*ways(?:\s*2)?|starlight\s*princess|sweet\s*bonanza|sugar\s*rush|"
     r"wild\s*west\s*gold|aztec\s*gems|koi\s*gate|spaceman\s*slot|kakek\s*zeus|"
