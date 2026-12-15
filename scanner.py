@@ -69,6 +69,7 @@ class ScanReport:
     url: str
     status: str = "AMAN"  # AMAN | WASPADA | TERINFEKSI | ERROR
     findings: list[str] = field(default_factory=list)
+    details: list[str] = field(default_factory=list)
     title: str = "-"
 
 
@@ -139,6 +140,7 @@ def _check_cloaking_and_keywords(url: str, report: ScanReport) -> str | None:
             report.status = "TERINFEKSI"
             report.findings.append(f"Kata kunci judi pada {label}: {', '.join(matches[:8])}")
 
+    report.details.append(f"Cloaking & Title: {baseline_len:,} byte | {baseline_title[:70]}")
     return baseline_html
 
 
@@ -186,17 +188,28 @@ def _check_external_scripts_and_css(url: str, html: str, report: ScanReport) -> 
                 report.status = "WASPADA"
             report.findings.append(f"Iframe eksternal di luar whitelist: {src}")
 
+    ext_count = sum(
+        1
+        for s in soup.find_all("script", src=True)
+        if s["src"].strip().startswith(("http://", "https://"))
+        and urlparse(s["src"].strip()).netloc.lower() != base_host
+    )
+    report.details.append(f"Skrip Eksternal: {ext_count} ditemukan")
+
 
 def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
     """Scan robots.txt, sitemaps, and public WordPress REST API for spam."""
+    checked_paths: list[str] = []
     for path in ("/robots.txt", "/wp-sitemap.xml", "/sitemap.xml"):
         resp = _fetch(f"{url}{path}")
         if resp and resp.status_code == 200:
+            checked_paths.append(path)
             matches = sorted(set(m.lower() for m in GAMBLING_PATTERN.findall(resp.text)))
             if matches:
                 report.status = "TERINFEKSI"
                 report.findings.append(f"Spam terdeteksi di {path}: {', '.join(matches[:6])}")
 
+    wp_api_ok: list[str] = []
     for ep in ("/wp-json/wp/v2/posts?per_page=15", "/wp-json/wp/v2/pages?per_page=15"):
         resp = _fetch(f"{url}{ep}")
         if resp and resp.status_code == 200:
@@ -206,6 +219,7 @@ def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
                 continue
             if not isinstance(items, list):
                 continue
+            wp_api_ok.append(ep.split("?")[0].split("/")[-1])
             for item in items:
                 content = (
                     item.get("title", {}).get("rendered", "")
@@ -218,6 +232,11 @@ def _check_sitemaps_and_wp_api(url: str, report: ScanReport) -> None:
                     report.findings.append(
                         f"Konten WP API mencurigakan ({item.get('link', ep)}): {', '.join(matches[:5])}"
                     )
+
+    report.details.append(
+        f"Sitemap/Robots: {', '.join(checked_paths) if checked_paths else 'tidak tersedia'} | "
+        f"WP API: {', '.join(wp_api_ok) if wp_api_ok else 'non-WP/tertutup'}"
+    )
 
 
 def scan_domain(domain: str) -> ScanReport:

@@ -27,16 +27,18 @@ def _load_domains() -> list[str]:
 def _format_report(reports: list[ScanReport]) -> str:
     now_str = datetime.now(TIMEZONE).strftime("%d %b %Y %H:%M WIB")
     icons = {"AMAN": "✅", "WASPADA": "⚠️", "TERINFEKSI": "🚨", "ERROR": "❌"}
-    lines = [f"🛡️ <b>Laporan Mingguan Keamanan Website</b>\n🕒 {html.escape(now_str)}\n"]
+    lines = [f"🛡️ <b>Laporan Keamanan Website (6 Lapis)</b>\n🕒 {html.escape(now_str)}\n"]
 
     for rep in reports:
         icon = icons.get(rep.status, "❔")
         lines.append(f"{icon} <b>{html.escape(rep.status)}</b> — <code>{html.escape(rep.url)}</code>")
         if rep.findings:
-            for item in rep.findings[:5]:
-                lines.append(f"   • {html.escape(item)}")
+            for item in rep.findings[:8]:
+                lines.append(f"   🚨 {html.escape(item)}")
         else:
-            lines.append("   • Bersih (6 lapis pengecekan eksternal lolos)")
+            lines.append("   • Bersih (tidak ditemukan indikasi judi online)")
+        for detail in rep.details:
+            lines.append(f"   • {html.escape(detail)}")
         lines.append("")
 
     return "\n".join(lines).strip()
@@ -44,17 +46,19 @@ def _format_report(reports: list[ScanReport]) -> str:
 
 def _send_telegram(token: str, chat_id: str, text: str) -> None:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    resp = requests.post(
-        url,
-        json={
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-        timeout=15,
-    )
-    resp.raise_for_status()
+    chunks = [text[i : i + 3800] for i in range(0, len(text), 3800)]
+    for chunk in chunks:
+        resp = requests.post(
+            url,
+            json={
+                "chat_id": chat_id,
+                "text": chunk,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
 
 
 def main() -> None:
