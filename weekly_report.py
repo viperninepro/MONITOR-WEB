@@ -62,7 +62,8 @@ def main() -> None:
     if not token or not chat_id:
         raise RuntimeError("TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID wajib diisi.")
 
-    domains = _load_domains()
+    target_domain = os.getenv("TARGET_DOMAIN", "").strip()
+    domains = [target_domain] if target_domain else _load_domains()
     if not domains:
         raise RuntimeError("Daftar domain di domains.json kosong.")
 
