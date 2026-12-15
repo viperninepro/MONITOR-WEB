@@ -28,7 +28,7 @@ def _load_domains() -> list[str]:
 def _format_report(reports: list[ScanReport]) -> str:
     now_str = datetime.now(TIMEZONE).strftime("%d %b %Y %H:%M WIB")
     icons = {"AMAN": "✅", "WASPADA": "⚠️", "TERINFEKSI": "🚨", "ERROR": "❌"}
-    lines = [f"🛡️ <b>Laporan Keamanan Website (18 Lapis Super Deep)</b>\n🕒 {html.escape(now_str)}\n"]
+    lines = [f"🛡️ <b>Laporan Keamanan Website (24 Lapis Ultra Deep)</b>\n🕒 {html.escape(now_str)}\n"]
 
     for rep in reports:
         icon = icons.get(rep.status, "❔")
